@@ -18,7 +18,7 @@ def main():
         raise RuntimeError("api key is not found")
 
     client = OpenAI(
-        base_url="https://openrouter.ai/api/v1",
+        base_url="https://integrate.api.nvidia.com/v1",
         api_key=api_key,
     )
 
@@ -36,14 +36,19 @@ def main():
         print(f"User prompt: {args.user_prompt}")
 
     for _ in range(MAX_ITERATIONS):
-        response = None
+        stream = None
         for attempt in range(5):
             try:
-                response = client.chat.completions.create(
-                    model="openrouter/free",
+                stream = client.chat.completions.create(
+                    model="nvidia/nemotron-3-ultra-550b-a55b",
                     messages=messages,
                     tools=available_functions,
-                    temperature=0,
+                    temperature=1,
+                    top_p=0.95,
+                    max_tokens=16384,
+                    extra_body={"chat_template_kwargs":{"enable_thinking":True}},
+                    stream=True,
+                    stream_options={"include_usage": True},
                 )
                 break
             except RateLimitError:
@@ -54,34 +59,88 @@ def main():
                     print(f"Rate limited (429), retrying in {sleep_time}s...")
                 time.sleep(sleep_time)
 
-        if response is None:
+        if stream is None:
             raise RuntimeError("Failed to get a response from the model")
 
-        if response.usage is None:
+        content_parts = []
+        tool_calls_by_index = {}
+        usage = None
+
+        for chunk in stream:
+            if getattr(chunk, "usage", None) is not None:
+                usage = chunk.usage
+
+            if not chunk.choices:
+                continue
+            
+            delta = chunk.choices[0].delta
+
+            reasoning = getattr(delta, "reasoning_content", None)
+            if reasoning:   
+                print(reasoning, end="", flush = True)
+
+            if delta.content is not None:
+                content_parts.append(delta.content)
+                print(delta.content, end="", flush = True)
+
+            if delta.tool_calls:
+                for tc_delta in delta.tool_calls:
+                    idx = tc_delta.index
+                    entry = tool_calls_by_index.setdefault(
+                        idx,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if tc_delta.id:
+                        entry["id"] += tc_delta.id
+                    if tc_delta.type:
+                        entry["type"] = tc_delta.type
+                    if tc_delta.function:
+                        if tc_delta.function.name:
+                            entry["function"]["name"] += tc_delta.function.name
+                        if tc_delta.function.arguments:
+                            entry["function"]["arguments"] += tc_delta.function.arguments
+        print()
+
+
+        if usage is None:
             raise RuntimeError("response usage info is missing")
 
         if args.verbose:
-            print(f"Prompt tokens: {response.usage.prompt_tokens}")
-            print(f"Response tokens: {response.usage.completion_tokens}")
+            print(f"Prompt tokens: {usage.prompt_tokens}")
+            print(f"Response tokens: {usage.completion_tokens}")
+        
+        full_content = "".join(content_parts) or None
+        tool_calls = [
+            tool_calls_by_index[i] for i in sorted(tool_calls_by_index.keys())
+        ]
 
-        message = response.choices[0].message
-        messages.append(message)
+        assistant_message = {
+            "role": "assistant",
+            "content": full_content,    
+        }
+        if tool_calls:
+            assistant_message["tool_calls"] = tool_calls
 
-        if message.tool_calls:
-            for tool_call in message.tool_calls:
-                if tool_call.type != "function":
+        messages.append(assistant_message)
+
+
+        if tool_calls:
+            for tool_call in tool_calls:
+                if tool_call["type"] != "function":
                     continue
                 result_message = call_function(tool_call, verbose=args.verbose)
                 if not result_message.get("content"):
                     raise RuntimeError(
-                        f"Empty function response for {tool_call.function.name}"
+                        f"Empty function response for {tool_call['function']['name']}"
                     )
                 if args.verbose:
                     print(f"-> {result_message['content']}")
                 messages.append(result_message)
         else:
-            if message.content:
-                print(message.content)
             return
 
     print(

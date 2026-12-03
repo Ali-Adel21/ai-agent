@@ -20,9 +20,23 @@ function_map: dict[str, Callable[..., str]] = {
     "write_file": write_file,
 }
 
+def _get_tool_call_parts(tool_call) -> tuple[str, str, str]:
+    if isinstance(tool_call, dict):
+        fn = tool_call.get("function", {})
+        return (
+            tool_call.get("id", ""),
+            fn.get("name", ""),
+            fn.get("arguments") or "{}",
+        )
+    return ( 
+        tool_call.id,
+        tool_call.function.name, 
+        tool_call.function.arguments or "{}", 
+    )
+
 def call_function(tool_call, verbose: bool = False) -> dict:
-    function_name = tool_call.function.name
-    function_args = json.loads(tool_call.function.arguments or "{}")
+    tool_call_id, function_name, raw_args = _get_tool_call_parts(tool_call)
+    function_args = json.loads(raw_args)
     
     if verbose:
         print(f" - Calling function: {function_name}({function_args})")
@@ -32,7 +46,7 @@ def call_function(tool_call, verbose: bool = False) -> dict:
     if function_name not in function_map:
         return {
             "role": "tool",
-            "tool_call_id": tool_call.id,
+            "tool_call_id": tool_call_id,
             "content": f"Error: Unknown function: {function_name}",
         }
 
@@ -41,7 +55,7 @@ def call_function(tool_call, verbose: bool = False) -> dict:
 
     return {
         "role": "tool",
-        "tool_call_id": tool_call.id,
+        "tool_call_id": tool_call_id,
         "content": result,
     }
     
